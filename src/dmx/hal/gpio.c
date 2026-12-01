@@ -10,8 +10,14 @@ struct dmx_gpio_t {
 } dmx_gpio_context[DMX_NUM_MAX] = {
     {-1},
     {-1},
-#if DMX_NUM_MAX > 2
+#if defined(SOC_UART_HP_NUM)
+#if SOC_UART_HP_NUM > 2
     {-1},
+#endif
+#else
+#if SOC_UART_NUM > 2 && !CONFIG_IDF_TARGET_ESP32C6
+    {-1},
+#endif
 #endif
 };
 
