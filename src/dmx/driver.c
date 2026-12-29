@@ -164,7 +164,15 @@ bool dmx_driver_install(dmx_port_t dmx_num, const dmx_config_t *config,
   // Data buffer
   driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
   driver->dmx.size = DMX_PACKET_SIZE_MAX;
+  driver->dmx.rx_size = DMX_PACKET_SIZE_MAX;
+  driver->dmx.frame.size = 0;
+  driver->dmx.frame.sc = -1;
+  driver->dmx.frame.err = DMX_OK;
+  driver->dmx.frame.ready = false;
+  driver->dmx.last_slot_timestamp = 0;
+  driver->dmx.send_pending = false;
   memset(driver->dmx.data, 0, sizeof(driver->dmx.data));
+  memset(driver->dmx.rx, 0, sizeof(driver->dmx.rx));
   driver->dmx.status = DMX_STATUS_IDLE;
   driver->dmx.progress = DMX_PROGRESS_STALE;
   driver->dmx.last_controller_pid = 0;
@@ -263,6 +271,12 @@ bool dmx_driver_delete(dmx_port_t dmx_num) {
     dmx_sniffer_disable(dmx_num);
   }
 
+  // Stop receiving so that the UART ISR can't restart the hardware timer
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+  dmx_uart_disable_interrupt(dmx_num, DMX_INTR_RX_ALL);
+  driver->dmx.progress = DMX_PROGRESS_STALE;
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+
   // Free hardware timer ISR
   dmx_timer_deinit(dmx_num);
 
@@ -319,6 +333,8 @@ bool dmx_driver_disable(dmx_port_t dmx_num) {
   if (driver->dmx.status != DMX_STATUS_SENDING) {
     dmx_uart_disable_interrupt(dmx_num, DMX_INTR_RX_ALL);
     dmx_uart_clear_interrupt(dmx_num, DMX_INTR_RX_ALL);
+    driver->dmx.progress = DMX_PROGRESS_STALE;  // Drop the frame in progress
+    driver->dmx.frame.ready = false;
     driver->is_enabled = false;
     ret = true;
   }

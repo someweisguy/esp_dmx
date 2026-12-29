@@ -370,7 +370,7 @@ int num_slots_to_receive = 96;
 dmx_receive_num(DMX_NUM_1, &packet, num_slots_to_receive, DMX_TIMEOUT_TICK);
 ```
 
-The function `dmx_receive()` can be viewed as a wrapper for `dmx_receive_num()` where the number of slots to receive is equal to the packet size of the last DMX packet received. When the desired number of slots to receive is greater than the actual number of slots received (e.g. when waiting to receive 513 slots, but only 128 are received) the function will unblock upon receiving the DMX break for the subsequent packet and the `packet.err` will be set to `DMX_ERR_NOT_ENOUGH_SLOTS`.
+The function `dmx_receive()` can be viewed as a wrapper for `dmx_receive_num()` which receives a whole packet, whatever its size. A packet ends when the DMX break for the subsequent packet is received, when no slot is received for `DMX_RX_IDLE_TIMEOUT_US` microseconds (3000 by default), or when `DMX_PACKET_SIZE_MAX` slots are received. When the desired number of slots to receive is greater than the actual number of slots received (e.g. when waiting to receive 256 slots, but only 128 are received) the function will unblock at the end of the packet and the `packet.err` will be set to `DMX_ERR_NOT_ENOUGH_SLOTS` and the `packet.size` will be set to the number of slots received. This error is not set when the desired number of slots is `DMX_PACKET_SIZE_MAX`.
 
 There are two variations to the `dmx_read()` function. The function `dmx_read_offset()` is similar to `dmx_read()` but allows a small footprint of the entire DMX packet to be read.
 
@@ -774,7 +774,7 @@ On rare occasions, DMX packets can become corrupted. Errors are typically detect
 ```c
 uint8_t data[DMX_PACKET_SIZE];
 
-int num_slots = DMX_PACKET_SIZE;
+int num_slots = 256;
 dmx_packet_t packet;
 while (true) {
   if (dmx_receive_num(DMX_NUM_1, &packet, num_slots, DMX_TIMEOUT_TICK)) {

@@ -25,7 +25,9 @@ static bool DMX_ISR_ATTR dmx_timer_isr(
   dmx_driver_t *const driver = (dmx_driver_t *)arg;
   const dmx_port_t dmx_num = driver->dmx_num;
   int task_awoken = false;
+  bool frame_has_ended = false;
 
+  taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
   if (driver->dmx.status == DMX_STATUS_SENDING) {
     if (driver->dmx.progress == DMX_PROGRESS_IN_BREAK) {
       dmx_uart_invert_tx(dmx_num, 0);
@@ -45,14 +47,33 @@ static bool DMX_ISR_ATTR dmx_timer_isr(
       // Enable DMX write interrupts
       dmx_uart_enable_interrupt(dmx_num, DMX_INTR_TX_ALL);
     }
+  } else if (driver->dmx.progress == DMX_PROGRESS_IN_DATA &&
+             driver->dmx.head > 0) {
+    // The frame in progress is complete if the line has been idle long enough.
+    // Otherwise, slots were received after the alarm was set.
+    const int64_t idle_time =
+        dmx_timer_get_micros_since_boot() - driver->dmx.last_slot_timestamp;
+    frame_has_ended = driver->is_controller ||
+                      (idle_time >= DMX_RX_IDLE_TIMEOUT_US &&
+                       dmx_uart_get_rxfifo_len(dmx_num) == 0);
+    if (!frame_has_ended) {
+      // Wait for the rest of the timeout, and at least for one slot
+      const int64_t time_left = DMX_RX_IDLE_TIMEOUT_US - idle_time;
+      dmx_timer_set_alarm_from_now(dmx_num, time_left > 44 ? time_left : 44);
+    }
   } else {
-    taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-    if (driver->task_waiting) {
+    // Notify the task if it was the one to set the alarm
+    if (driver->task_waiting &&
+        (driver->is_controller || driver->dmx.send_pending)) {
       xTaskNotifyFromISR(driver->task_waiting, DMX_OK, eSetValueWithOverwrite,
                          &task_awoken);
     }
-    taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
     dmx_timer_stop(dmx_num);  // TODO: is this needed?
+  }
+  taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+
+  if (frame_has_ended) {
+    dmx_uart_rx_frame_end(driver, 0, DMX_OK, &task_awoken);
   }
 
   return task_awoken;
@@ -104,6 +125,7 @@ bool dmx_timer_init(dmx_port_t dmx_num, void *isr_context, int isr_flags) {
 
 void dmx_timer_deinit(dmx_port_t dmx_num) {
   struct dmx_timer_t *timer = &dmx_timer_context[dmx_num];
+  dmx_timer_stop(dmx_num);  // A running timer can't be disabled
 #if ESP_IDF_VERSION_MAJOR >= 5
   gptimer_disable(timer->gptimer_handle);
   gptimer_del_timer(timer->gptimer_handle);
@@ -150,13 +172,25 @@ void DMX_ISR_ATTR dmx_timer_set_alarm(dmx_port_t dmx_num, uint64_t alarm,
 #endif
 }
 
+void DMX_ISR_ATTR dmx_timer_set_alarm_from_now(dmx_port_t dmx_num,
+                                               uint64_t delay) {
+  struct dmx_timer_t *timer = &dmx_timer_context[dmx_num];
+  uint64_t counter = 0;
+#if ESP_IDF_VERSION_MAJOR >= 5
+  gptimer_get_raw_count(timer->gptimer_handle, &counter);
+#else
+  counter = timer_group_get_counter_value_in_isr(timer->group, timer->idx);
+#endif
+  dmx_timer_set_alarm(dmx_num, counter + delay, false);
+}
+
 void DMX_ISR_ATTR dmx_timer_start(dmx_port_t dmx_num) {
   struct dmx_timer_t *timer = &dmx_timer_context[dmx_num];
   if (!timer->is_running) {
 #if ESP_IDF_VERSION_MAJOR >= 5
     gptimer_start(timer->gptimer_handle);
 #else
-    timer_start(timer->group, timer->idx);
+    timer_group_set_counter_enable_in_isr(timer->group, timer->idx, 1);
 #endif
     timer->is_running = true;
   }

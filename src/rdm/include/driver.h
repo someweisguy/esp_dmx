@@ -24,6 +24,16 @@ const rdm_uid_t *rdm_uid_get(dmx_port_t dmx_num);
 bool rdm_read_header(dmx_port_t dmx_num, rdm_header_t *header);
 
 /**
+ * @brief Same as rdm_read_header() but parses an arbitrary buffer instead of
+ * the driver packet buffer. Used by the ISR on the live receive buffer.
+ *
+ * @param data A pointer to the packet bytes.
+ * @param[out] header A pointer to an RDM header, or NULL to only validate.
+ * @return true if the buffer holds a valid RDM header and checksum.
+ */
+bool rdm_parse_header(const uint8_t *data, rdm_header_t *header);
+
+/**
  * @brief Reads RDM parameter data from the DMX driver buffer. This function
  * does not verify that the packet being read is a valid RDM packet.
  *

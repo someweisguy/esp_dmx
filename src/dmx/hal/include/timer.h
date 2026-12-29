@@ -91,6 +91,14 @@ void dmx_timer_set_counter(dmx_port_t dmx_num, uint64_t counter);
 void dmx_timer_set_alarm(dmx_port_t dmx_num, uint64_t alarm, bool auto_reload);
 
 /**
+ * @brief Sets the alarm of the DMX timer relative to its current counter value.
+ *
+ * @param timer A handle to the DMX timer.
+ * @param delay The delay before the alarm in microseconds.
+ */
+void dmx_timer_set_alarm_from_now(dmx_port_t dmx_num, uint64_t delay);
+
+/**
  * @brief Starts the DMX timer.
  *
  * @param timer A handle to the DMX timer.

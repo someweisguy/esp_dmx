@@ -111,9 +111,10 @@ bool DMX_ISR_ATTR rdm_read_header(dmx_port_t dmx_num, rdm_header_t *header) {
   DMX_CHECK(dmx_num < DMX_NUM_MAX, 0, "dmx_num error");
   DMX_CHECK(dmx_driver[dmx_num] != NULL, 0, "driver is not installed");
 
-  dmx_driver_t *const driver = dmx_driver[dmx_num];
+  return rdm_parse_header(dmx_driver[dmx_num]->dmx.data, header);
+}
 
-  const uint8_t *data = driver->dmx.data;
+bool DMX_ISR_ATTR rdm_parse_header(const uint8_t *data, rdm_header_t *header) {
   uint16_t checksum = 0;
 
   // Check if packet is standard RDM packet or RDM discovery response packet

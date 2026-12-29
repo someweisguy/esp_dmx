@@ -27,8 +27,12 @@ size_t dmx_read_offset(dmx_port_t dmx_num, size_t offset, void *destination,
 
   dmx_driver_t *const driver = dmx_driver[dmx_num];
 
-  // Copy data from the driver buffer to the destination asynchronously
+  // Copy data from the driver buffer to the destination. The copy is done
+  // under the spinlock so that the ISR cannot publish a new frame halfway
+  // through it.
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
   memcpy(destination, driver->dmx.data + offset, size);
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
 
   return size;
 }
@@ -85,7 +89,12 @@ size_t dmx_write_offset(dmx_port_t dmx_num, size_t offset, const void *source,
 
   // Flip the DMX bus to write mode
   if (dmx_uart_get_rts(dmx_num) == 1) {
+    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+    // Drop the incoming frame so that it can't overwrite the data to send
+    driver->dmx.progress = DMX_PROGRESS_STALE;
+    driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
     dmx_uart_set_rts(dmx_num, 0);
+    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   }
 
   // Copy data from the source to the driver buffer asynchronously
@@ -152,33 +161,36 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
     taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
     driver->dmx.progress = DMX_PROGRESS_STALE;
     driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
+    driver->dmx.frame.ready = false;
     dmx_uart_set_rts(dmx_num, 1);
     taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   }
 
-  // Update the receive size only if it has changed
-  int old_size;
-  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  old_size = driver->dmx.size;
-  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-  if (size != old_size) {
-    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-    driver->dmx.size = size;
-    if (driver->dmx.progress != DMX_PROGRESS_STALE &&
-        driver->dmx.head >= size) {
-      driver->dmx.progress = DMX_PROGRESS_COMPLETE;
-    }
-    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+  // Record the number of slots the caller wants. The frame is closed early
+  // once that many slots are received; otherwise it is closed by the break
+  // or the line idle timeout, whatever its length.
+  if (size == 0 || size > DMX_PACKET_SIZE_MAX) {
+    size = DMX_PACKET_SIZE_MAX;
   }
+  const TaskHandle_t current_task_handle = xTaskGetCurrentTaskHandle();
+  bool frame_is_ready;
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+  if (size > driver->dmx.rx_size &&
+      driver->dmx.frame.size >= driver->dmx.rx_size &&
+      !dmx_start_code_is_rdm(driver->dmx.frame.sc)) {
+    // The last frame was closed early because fewer slots were wanted
+    driver->dmx.frame.ready = false;
+  }
+  driver->dmx.rx_size = size;
+  frame_is_ready = driver->dmx.frame.ready;
+  if (!frame_is_ready && wait_ticks > 0) {
+    // Tell the DMX driver that this task is awaiting a DMX packet
+    driver->task_waiting = current_task_handle;
+  }
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
 
   // Guard against condition where this task cannot block and data isn't ready
-  int packet_status;
-  int packet_size;
-  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  packet_status = driver->dmx.progress;
-  packet_size = driver->dmx.head;
-  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-  if (packet_status != DMX_PROGRESS_COMPLETE && wait_ticks == 0) {
+  if (!frame_is_ready && wait_ticks == 0) {
     // Not enough DMX data has been received yet - return early
     if (packet != NULL) {
       packet->err = DMX_ERR_TIMEOUT;
@@ -191,14 +203,8 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
   }
 
   // Block the task to wait for data to be ready
-  dmx_err_t err;
-  if (packet_status != DMX_PROGRESS_COMPLETE) {
-    // Tell the DMX driver that this task is awaiting a DMX packet
-    const TaskHandle_t current_task_handle = xTaskGetCurrentTaskHandle();
-    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-    driver->task_waiting = current_task_handle;
-    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-
+  dmx_err_t err = DMX_OK;
+  if (!frame_is_ready) {
     // Determine if it is necessary to set a hardware timeout alarm
     int64_t timer_alarm;
     if (driver->is_controller) {
@@ -217,6 +223,10 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
           dmx_timer_get_micros_since_boot() - last_timestamp;
       if (timer_elapsed > timer_alarm) {
         // Return early if the time elapsed is greater than the timer alarm
+        taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+        driver->task_waiting = NULL;
+        taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+        xTaskNotifyStateClear(current_task_handle);  // Avoid race condition
         if (packet != NULL) {
           packet->err = DMX_ERR_TIMEOUT;
           packet->sc = -1;
@@ -238,11 +248,10 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
     // Wait for the DMX driver to notify this task that DMX is ready
     const bool notified = xTaskNotifyWait(0, -1, (uint32_t *)&err, wait_ticks);
     taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-    packet_size = driver->dmx.head;
     driver->task_waiting = NULL;
     taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+    xTaskNotifyStateClear(current_task_handle);  // Avoid race condition
     if (!notified) {
-      xTaskNotifyStateClear(current_task_handle);  // Avoid race condition
       if (packet != NULL) {
         packet->err = DMX_ERR_TIMEOUT;
         packet->sc = -1;
@@ -253,26 +262,30 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
       dmx_parameter_commit(dmx_num);
       return 0;
     }
-  } else {
-    // TODO: store error code on the driver
-    err = DMX_OK;
-  }
-  if (packet_size < 0) {
-    packet_size = 0;
   }
 
-  // Parse DMX packet data
+  // Read the frame published by the ISR
+  int packet_size;
+  int packet_sc;
   taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  driver->dmx.progress = DMX_PROGRESS_STALE;  // Prevent parsing old data
+  if (driver->dmx.frame.ready) {
+    driver->dmx.frame.ready = false;  // Prevent parsing old data
+    packet_size = driver->dmx.frame.size;
+    packet_sc = driver->dmx.frame.sc;
+    err = driver->dmx.frame.err;
+    if (err == DMX_OK && packet_size < size && size < DMX_PACKET_SIZE_MAX &&
+        !dmx_start_code_is_rdm(packet_sc)) {
+      err = DMX_ERR_NOT_ENOUGH_SLOTS;
+    }
+  } else {
+    // The RDM response was not received in time
+    driver->dmx.progress = DMX_PROGRESS_STALE;
+    packet_size = 0;
+    packet_sc = -1;
+  }
   taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   if (packet != NULL) {
-    if (packet_size > 0) {
-      taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-      packet->sc = driver->dmx.data[0];
-      taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-    } else {
-      packet->sc = -1;
-    }
+    packet->sc = packet_sc;
     packet->err = err;
     packet->size = packet_size;
     packet->is_rdm = dmx_start_code_is_rdm(packet->sc);
@@ -288,12 +301,8 @@ size_t dmx_receive(dmx_port_t dmx_num, dmx_packet_t *packet,
   DMX_CHECK(dmx_driver_is_installed(dmx_num), 0, "driver is not installed");
   DMX_CHECK(dmx_driver_is_enabled(dmx_num), 0, "driver is not enabled");
 
-  size_t size;
-  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  size = dmx_driver[dmx_num]->dmx.size;
-  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-
-  return dmx_receive_num(dmx_num, packet, size, wait_ticks);
+  // Wait for the end of the frame, whatever its length
+  return dmx_receive_num(dmx_num, packet, DMX_PACKET_SIZE_MAX, wait_ticks);
 }
 
 size_t dmx_send_num(dmx_port_t dmx_num, size_t size) {
@@ -313,6 +322,14 @@ size_t dmx_send_num(dmx_port_t dmx_num, size_t size) {
     xSemaphoreGiveRecursive(driver->mux);
     return 0;
   }
+
+  // Stop receiving because the driver is about to send
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+  driver->dmx.progress = DMX_PROGRESS_STALE;
+  driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
+  driver->dmx.frame.ready = false;
+  dmx_timer_stop(dmx_num);
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
 
   // Determine if the packet was an RDM packet
   bool is_rdm;
@@ -356,11 +373,17 @@ size_t dmx_send_num(dmx_port_t dmx_num, size_t size) {
 
   // If necessary, set an alarm to wait the minimum duration before sending
   int64_t timer_elapsed;
+  bool too_late;
   const TaskHandle_t this_task_handle = xTaskGetCurrentTaskHandle();
   taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
   timer_elapsed =
       dmx_timer_get_micros_since_boot() - driver->dmx.controller_eop_timestamp;
-  if (timer_elapsed < timer_alarm) {
+  // It is too late to respond if the controller has started to send DMX again
+  too_late = !driver->is_controller &&
+             (timer_elapsed > RDM_TIMING_RESPONDER_MAX ||
+              driver->dmx.last_controller_pid == 0);
+  if (!too_late && timer_elapsed < timer_alarm) {
+    driver->dmx.send_pending = true;
     dmx_timer_set_counter(dmx_num, timer_elapsed);
     dmx_timer_set_alarm(dmx_num, timer_alarm, false);
     dmx_timer_start(dmx_num);
@@ -368,20 +391,21 @@ size_t dmx_send_num(dmx_port_t dmx_num, size_t size) {
   }
   taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
 
+  // Return early if it is too late to send a response packet
+  if (too_late) {
+    xSemaphoreGiveRecursive(driver->mux);
+    return 0;
+  }
+
   // Block if an alarm was set
   if (timer_elapsed < timer_alarm) {
     if (!xTaskNotifyWait(0, ULONG_MAX, NULL, dmx_ms_to_ticks(20))) {
       __unreachable();  // The hardware timer should always notify the task
     }
+    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
     driver->task_waiting = NULL;
-  }
-
-  // Return early if it is too late to send a response packet
-  if (!driver->is_controller) {
-    if (timer_elapsed > RDM_TIMING_RESPONDER_MAX) {
-      xSemaphoreGiveRecursive(driver->mux);
-      return 0;
-    }
+    driver->dmx.send_pending = false;
+    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   }
 
   // Turn the DMX bus around and get the send size

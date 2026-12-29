@@ -67,6 +67,15 @@ enum dmx_parameter_type_t {
   DMX_PARAMETER_TYPE_NON_VOLATILE_STAGED,
 };
 
+/** @brief Microseconds of line idle (no slot received) after which a frame in
+ * progress is considered complete. This must be longer than the inter-slot time
+ * allowed in RDM requests. E1.11 permits longer gaps in DMX frames. A frame
+ * split by this timeout is reported with the slots received so far and the
+ * remainder is discarded until the next break.*/
+#ifndef DMX_RX_IDLE_TIMEOUT_US
+#define DMX_RX_IDLE_TIMEOUT_US 3000
+#endif
+
 enum {
   DMX_HEAD_WAITING_FOR_BREAK = -1,  // The driver is awaiting a DMX break.
 
@@ -128,8 +137,18 @@ typedef struct dmx_driver_t {
   // Data buffer
   struct dmx_driver_dmx_t {
     int head;  // The index of the slot being transmitted or received.
-    uint8_t data[DMX_PACKET_SIZE_MAX];  // The buffer that stores the DMX packet.
-    int size;  // The expected size of the incoming/outgoing packet.
+    uint8_t data[DMX_PACKET_SIZE_MAX];  // The packet buffer seen by the task-side API: the last complete received frame, or the packet being written/sent.
+    uint8_t rx[DMX_PACKET_SIZE_MAX];  // The live receive buffer written by the ISR. Copied into 'data' when a frame is closed.
+    int size;  // The size of the outgoing packet (transmit only).
+    int rx_size;  // The number of slots requested by dmx_receive_num(). A frame is closed early once this many slots are received; DMX_PACKET_SIZE_MAX means "wait for the end of the frame".
+    struct {
+      int size;     // The number of slots of the last closed frame (copied into 'data').
+      int sc;       // The start code of the last closed frame, or -1.
+      int err;      // The dmx_err_t of the last closed frame.
+      bool ready;   // True until the last closed frame is returned to a task.
+    } frame;
+    int64_t last_slot_timestamp;  // The timestamp (in microseconds since boot) of the last slot received.
+    bool send_pending;  // True while a task uses the timer to wait before sending.
     int status;  // The status of the DMX port.
     int progress;  // The progress of the current packet.
     rdm_pid_t last_controller_pid;  // The PID of the last controller-generated packet.
