@@ -164,9 +164,15 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
   if (size != old_size) {
     taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
     driver->dmx.size = size;
+    const int expected_size = size > 0 ? size : driver->dmx.rx_size;
     if (driver->dmx.progress != DMX_PROGRESS_STALE &&
-        driver->dmx.head >= size) {
+        driver->dmx.head >= expected_size) {
       driver->dmx.progress = DMX_PROGRESS_COMPLETE;
+    } else if (driver->dmx.progress == DMX_PROGRESS_COMPLETE &&
+               driver->dmx.head > 0 &&
+               !dmx_start_code_is_rdm(driver->dmx.data[0])) {
+      // More slots are now wanted from this DMX packet
+      driver->dmx.progress = DMX_PROGRESS_IN_DATA;
     }
     taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   }
@@ -238,7 +244,12 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
     // Wait for the DMX driver to notify this task that DMX is ready
     const bool notified = xTaskNotifyWait(0, -1, (uint32_t *)&err, wait_ticks);
     taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-    packet_size = driver->dmx.head;
+    if (notified && err == DMX_ERR_NOT_ENOUGH_SLOTS) {
+      // The DMX break has already reset the head for the next packet
+      packet_size = driver->dmx.received;
+    } else {
+      packet_size = driver->dmx.head;
+    }
     driver->task_waiting = NULL;
     taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
     if (!notified) {
@@ -262,9 +273,12 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
   }
 
   // Parse DMX packet data
-  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  driver->dmx.progress = DMX_PROGRESS_STALE;  // Prevent parsing old data
-  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+  if (err != DMX_ERR_NOT_ENOUGH_SLOTS) {
+    // Skip this after a DMX break because the next packet has already started
+    taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+    driver->dmx.progress = DMX_PROGRESS_STALE;  // Prevent parsing old data
+    taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
+  }
   if (packet != NULL) {
     if (packet_size > 0) {
       taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
@@ -288,12 +302,8 @@ size_t dmx_receive(dmx_port_t dmx_num, dmx_packet_t *packet,
   DMX_CHECK(dmx_driver_is_installed(dmx_num), 0, "driver is not installed");
   DMX_CHECK(dmx_driver_is_enabled(dmx_num), 0, "driver is not enabled");
 
-  size_t size;
-  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
-  size = dmx_driver[dmx_num]->dmx.size;
-  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
-
-  return dmx_receive_num(dmx_num, packet, size, wait_ticks);
+  // Request a whole packet
+  return dmx_receive_num(dmx_num, packet, 0, wait_ticks);
 }
 
 size_t dmx_send_num(dmx_port_t dmx_num, size_t size) {

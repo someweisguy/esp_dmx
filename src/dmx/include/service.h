@@ -129,7 +129,10 @@ typedef struct dmx_driver_t {
   struct dmx_driver_dmx_t {
     int head;  // The index of the slot being transmitted or received.
     uint8_t data[DMX_PACKET_SIZE_MAX];  // The buffer that stores the DMX packet.
-    int size;  // The expected size of the incoming/outgoing packet.
+    int size;  // The size of the outgoing packet or the requested size of the incoming packet. Zero to request a whole packet.
+    int rx_size;  // The size that DMX packets are expected to have. It follows the packets received.
+    int last_rx_size;  // The size of the last DMX packet received.
+    int received;  // The size of the last packet that was shorter than expected.
     int status;  // The status of the DMX port.
     int progress;  // The progress of the current packet.
     rdm_pid_t last_controller_pid;  // The PID of the last controller-generated packet.
