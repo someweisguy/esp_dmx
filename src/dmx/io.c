@@ -152,6 +152,7 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
     taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
     driver->dmx.progress = DMX_PROGRESS_STALE;
     driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
+    driver->is_controller = false;  // No RDM response is expected
     dmx_uart_set_rts(dmx_num, 1);
     taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
   }
@@ -217,6 +218,10 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
           dmx_timer_get_micros_since_boot() - last_timestamp;
       if (timer_elapsed > timer_alarm) {
         // Return early if the time elapsed is greater than the timer alarm
+        taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+        driver->is_controller = false;  // It is too late for the RDM response
+        driver->task_waiting = NULL;
+        taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
         if (packet != NULL) {
           packet->err = DMX_ERR_TIMEOUT;
           packet->sc = -1;
@@ -260,6 +265,9 @@ size_t dmx_receive_num(dmx_port_t dmx_num, dmx_packet_t *packet, size_t size,
   if (packet_size < 0) {
     packet_size = 0;
   }
+  taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
+  driver->is_controller = false;  // No RDM response is expected anymore
+  taskEXIT_CRITICAL(DMX_SPINLOCK(dmx_num));
 
   // Parse DMX packet data
   taskENTER_CRITICAL(DMX_SPINLOCK(dmx_num));
