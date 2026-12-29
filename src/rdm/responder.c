@@ -107,8 +107,10 @@ bool rdm_send_response(dmx_port_t dmx_num) {
   }
 
   // Send the RDM response
+  bool response_was_sent = (packet_size > 0);
   if (packet_size > 0) {
     if (!dmx_send_num(dmx_num, packet_size)) {
+      response_was_sent = false;
       rdm_set_boot_loader(dmx_num);
       // Generate information for the warning message if a response wasn't sent
       const int64_t micros_elapsed = dmx_timer_get_micros_since_boot() -
@@ -141,5 +143,6 @@ bool rdm_send_response(dmx_port_t dmx_num) {
     parameter->callback(dmx_num, &header, &response_header, parameter->context);
   }
 
-  return (packet_size > 0);
+  xSemaphoreGiveRecursive(driver->mux);
+  return response_was_sent;
 }
