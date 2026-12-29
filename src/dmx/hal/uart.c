@@ -34,6 +34,22 @@ static struct dmx_uart_t {
 #endif
 };
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
+// The module field was removed from uart_signal_conn_t during ESP-IDF v5.3
+static const periph_module_t dmx_uart_module[DMX_NUM_MAX] = {
+    PERIPH_UART0_MODULE,
+    PERIPH_UART1_MODULE,
+#if SOC_UART_HP_NUM > 2
+    PERIPH_UART2_MODULE,
+#elif SOC_UART_NUM > 2
+    PERIPH_LP_UART0_MODULE,
+#endif
+};
+#define DMX_UART_MODULE(dmx_num) (dmx_uart_module[dmx_num])
+#else
+#define DMX_UART_MODULE(dmx_num) (uart_periph_signal[dmx_num].module)
+#endif
+
 enum {
   RDM_TYPE_IS_NOT_RDM = 0,  // The packet is not RDM.
   RDM_TYPE_IS_DISCOVERY,    // The packet is an RDM discovery request.
@@ -327,15 +343,15 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
 bool dmx_uart_init(dmx_port_t dmx_num, void *isr_context, int isr_flags) {
   struct dmx_uart_t *uart = &dmx_uart_context[dmx_num];
 
-  periph_module_enable(uart_periph_signal[dmx_num].module);
+  periph_module_enable(DMX_UART_MODULE(dmx_num));
   if (dmx_num != 0) {  // Default UART port for console
 #if SOC_UART_REQUIRE_CORE_RESET
     // ESP32C3 workaround to prevent UART outputting garbage data
     uart_ll_set_reset_core(uart->dev, true);
-    periph_module_reset(uart_periph_signal[dmx_num].module);
+    periph_module_reset(DMX_UART_MODULE(dmx_num));
     uart_ll_set_reset_core(uart->dev, false);
 #else
-    periph_module_reset(uart_periph_signal[dmx_num].module);
+    periph_module_reset(DMX_UART_MODULE(dmx_num));
 #endif
   }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
@@ -381,7 +397,7 @@ bool dmx_uart_init(dmx_port_t dmx_num, void *isr_context, int isr_flags) {
 void dmx_uart_deinit(dmx_port_t dmx_num) {
   struct dmx_uart_t *uart = &dmx_uart_context[dmx_num];
   if (uart->num != 0) {  // Default UART port for console
-    periph_module_disable(uart_periph_signal[uart->num].module);
+    periph_module_disable(DMX_UART_MODULE(uart->num));
   }
 }
 
