@@ -4,13 +4,14 @@
 #include "dmx/hal/include/uart.h"
 #include "dmx/include/service.h"
 #include "hal/gpio_hal.h"
+#include "soc/soc_caps.h"
 
 struct dmx_gpio_t {
   int sniffer_pin;
 } dmx_gpio_context[DMX_NUM_MAX] = {
     {-1},
     {-1},
-#if DMX_NUM_MAX > 2
+#if SOC_UART_NUM > 2
     {-1},
 #endif
 };
