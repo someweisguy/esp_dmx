@@ -163,7 +163,10 @@ bool dmx_driver_install(dmx_port_t dmx_num, const dmx_config_t *config,
 
   // Data buffer
   driver->dmx.head = DMX_HEAD_WAITING_FOR_BREAK;
-  driver->dmx.size = DMX_PACKET_SIZE_MAX;
+  driver->dmx.size = 0;
+  driver->dmx.rx_size = DMX_PACKET_SIZE_MAX;
+  driver->dmx.last_rx_size = 0;
+  driver->dmx.received = 0;
   memset(driver->dmx.data, 0, sizeof(driver->dmx.data));
   driver->dmx.status = DMX_STATUS_IDLE;
   driver->dmx.progress = DMX_PROGRESS_STALE;

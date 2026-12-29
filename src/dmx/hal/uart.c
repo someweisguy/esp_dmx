@@ -81,15 +81,35 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
 
       // Handle DMX break condition
       if (intr_flags & DMX_INTR_RX_BREAK) {
-        // Handle possible condition where expected packet size is too large
-        if (driver->dmx.progress == DMX_PROGRESS_IN_DATA && dmx_head > 0) {
-          taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          driver->dmx.size = dmx_head - 1;  // Attempt to fix packet size
-          if (driver->task_waiting) {
-            xTaskNotifyFromISR(driver->task_waiting, DMX_ERR_NOT_ENOUGH_SLOTS,
-                               eSetValueWithOverwrite, &task_awoken);
+        if (dmx_head > 0) {
+          // The break is read from the FIFO as a null slot, so don't count it
+          const int packet_size = dmx_head - 1;
+
+          // Handle possible condition where expected packet size is too large
+          if (driver->dmx.progress == DMX_PROGRESS_IN_DATA) {
+            taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+            driver->dmx.received = packet_size;
+            if (driver->task_waiting) {
+              xTaskNotifyFromISR(driver->task_waiting, DMX_ERR_NOT_ENOUGH_SLOTS,
+                                 eSetValueWithOverwrite, &task_awoken);
+            }
+            taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
           }
-          taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+
+          // Follow the size of the DMX packets. A smaller size must be seen
+          // twice in a row because a glitch can also cut a packet short.
+          // Alternate start code packets are ignored: their size is unrelated
+          // to DMX data.
+          if (driver->dmx.data[0] == DMX_SC && packet_size > 0 &&
+              packet_size <= DMX_PACKET_SIZE_MAX) {
+            taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+            if (packet_size > driver->dmx.rx_size ||
+                packet_size == driver->dmx.last_rx_size) {
+              driver->dmx.rx_size = packet_size;
+            }
+            driver->dmx.last_rx_size = packet_size;
+            taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+          }
         }
 
         // Reset the DMX buffer for the next packet
@@ -239,8 +259,10 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
           taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
           driver->dmx.last_controller_pid = 0;
           driver->dmx.responder_sent_last = false;
+          packet_is_complete =
+              (dmx_head >= (driver->dmx.size > 0 ? driver->dmx.size
+                                                 : driver->dmx.rx_size));
           taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          packet_is_complete = (dmx_head >= driver->dmx.size);
           break;
         }
       }
@@ -287,6 +309,7 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
 
       // Update the DMX status and notify task
       taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      driver->dmx.size = 0;  // The size sent says nothing about the next packet
       driver->dmx.progress = DMX_PROGRESS_COMPLETE;
       driver->dmx.status = DMX_STATUS_IDLE;
       if (driver->task_waiting) {

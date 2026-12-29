@@ -281,8 +281,8 @@ int dmx_write_slot(dmx_port_t dmx_num, size_t slot_num, uint8_t value);
  * @param dmx_num The DMX port number.
  * @param[out] packet An optional pointer to a dmx_packet_t which contains
  * information about the received DMX packet.
- * @param size The number of bytes to receive before this function returns. This
- * value is ignored when receiving RDM packets.
+ * @param size The number of bytes to receive before this function returns or 0
+ * to receive a whole packet. This value is ignored when receiving RDM packets.
  * @param wait_ticks The number of ticks to wait before this function times out.
  * @return The size of the received DMX packet or 0 if no packet was received.
  */
