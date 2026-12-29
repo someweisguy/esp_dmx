@@ -1,5 +1,7 @@
 #include "include/uart.h"
 
+#include <string.h>
+
 #include "dmx/hal/include/timer.h"
 #include "dmx/include/service.h"
 #include "driver/uart.h"
@@ -43,6 +45,52 @@ enum {
   RDM_TYPE_IS_UNKNOWN,  // The packet is RDM, but it is unclear what type it is.
 };
 
+void DMX_ISR_ATTR dmx_uart_rx_frame_end(void *arg, int drop, int err,
+                                        int *task_awoken) {
+  dmx_driver_t *const driver = arg;
+  const dmx_port_t dmx_num = driver->dmx_num;
+
+  taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+  if (driver->dmx.progress != DMX_PROGRESS_IN_DATA) {
+    // Already closed (e.g. by the other ISR) - nothing to do
+    taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+    return;
+  }
+
+  int size = driver->dmx.head - drop;
+  if (size < 0) {
+    size = 0;
+  } else if (size > DMX_PACKET_SIZE_MAX) {
+    size = DMX_PACKET_SIZE_MAX;
+  }
+
+  // An empty frame (break followed by another break) is not worth reporting
+  if (size == 0 && err == DMX_OK) {
+    driver->dmx.progress = DMX_PROGRESS_STALE;
+    driver->dmx.status = DMX_STATUS_IDLE;
+    dmx_timer_stop(dmx_num);
+    taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+    return;
+  }
+
+  // Stop the timer before a task may use it to send a response
+  dmx_timer_stop(dmx_num);
+
+  // Publish the frame to the task-side buffer
+  memcpy(driver->dmx.data, driver->dmx.rx, size);
+  driver->dmx.frame.size = size;
+  driver->dmx.frame.sc = size > 0 ? driver->dmx.rx[0] : -1;
+  driver->dmx.frame.err = err;
+  driver->dmx.frame.ready = true;
+  driver->dmx.progress = DMX_PROGRESS_COMPLETE;
+  driver->dmx.status = DMX_STATUS_IDLE;
+  if (driver->task_waiting) {
+    xTaskNotifyFromISR(driver->task_waiting, err, eSetValueWithOverwrite,
+                       task_awoken);
+  }
+  taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+}
+
 static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
   const int64_t now = dmx_timer_get_micros_since_boot();
   dmx_driver_t *const driver = arg;
@@ -55,118 +103,120 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
 
     // DMX Receive ####################################################
     if (intr_flags & DMX_INTR_RX_ALL) {
-      // Read data into the DMX buffer if there is enough space
-      int dmx_head;
+      uint8_t *const rx = driver->dmx.rx;
+
+      // A frame is "open" from the break until it is closed by one of: the
+      // requested slot count being reached, the next break, the line going
+      // idle (hardware timer), a UART error, or a complete RDM packet.
       taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-      dmx_head = driver->dmx.head;
-      taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-      if (dmx_head >= 0 && dmx_head < DMX_PACKET_SIZE_MAX) {
-        int read_len = DMX_PACKET_SIZE_MAX - dmx_head;
-        dmx_uart_read_rxfifo(dmx_num, &driver->dmx.data[dmx_head], &read_len);
+      int dmx_head = driver->dmx.head;
+      // The progress describes the outgoing packet when the driver is sending
+      const int progress = driver->dmx.status == DMX_STATUS_SENDING
+                               ? DMX_PROGRESS_STALE
+                               : driver->dmx.progress;
+      const bool frame_open = (progress == DMX_PROGRESS_IN_BREAK ||
+                               progress == DMX_PROGRESS_IN_MAB ||
+                               progress == DMX_PROGRESS_IN_DATA);
+
+      // Drain the FIFO into the receive buffer while a frame is open. Bytes
+      // received before the first break, after a closed frame or beyond the
+      // buffer are discarded.
+      const int fifo_len = dmx_uart_get_rxfifo_len(dmx_num);
+      int read_len = 0;
+      if (frame_open && dmx_head >= 0 && dmx_head < DMX_PACKET_SIZE_MAX) {
+        read_len = DMX_PACKET_SIZE_MAX - dmx_head;
+        dmx_uart_read_rxfifo(dmx_num, &rx[dmx_head], &read_len);
         dmx_head += read_len;
-        taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
         driver->dmx.head = dmx_head;
-        taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-      } else {
-        if (dmx_head > 0) {
-          // Record the number of slots received for error reporting
-          dmx_head += dmx_uart_get_rxfifo_len(dmx_num);
-          taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          driver->dmx.head = dmx_head;
-          taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      }
+      if (read_len > 0 && !(intr_flags & DMX_INTR_RX_BREAK)) {
+        // UART ISR cannot detect MAB so we go straight to DMX_PROGRESS_IN_DATA
+        driver->dmx.progress = DMX_PROGRESS_IN_DATA;
+        driver->dmx.last_slot_timestamp = now;
+        if (dmx_head == read_len && !driver->is_controller) {
+          // These are the first slots so start the line idle detection
+          dmx_timer_set_alarm_from_now(dmx_num, DMX_RX_IDLE_TIMEOUT_US);
+          dmx_timer_start(dmx_num);
         }
+      }
+      taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      const int discarded = fifo_len - read_len;
+      if (discarded > 0) {
         dmx_uart_rxfifo_reset(dmx_num);
       }
-      dmx_uart_clear_interrupt(dmx_num, DMX_INTR_RX_ALL);
+      // Don't clear an interrupt that was raised after reading the status
+      dmx_uart_clear_interrupt(dmx_num, intr_flags & DMX_INTR_RX_ALL);
 
       // Handle DMX break condition
       if (intr_flags & DMX_INTR_RX_BREAK) {
-        if (dmx_head > 0) {
-          // The break is read from the FIFO as a null slot, so don't count it
-          const int packet_size = dmx_head - 1;
-
-          // Handle possible condition where expected packet size is too large
-          if (driver->dmx.progress == DMX_PROGRESS_IN_DATA) {
-            taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-            driver->dmx.received = packet_size;
-            if (driver->task_waiting) {
-              xTaskNotifyFromISR(driver->task_waiting, DMX_ERR_NOT_ENOUGH_SLOTS,
-                                 eSetValueWithOverwrite, &task_awoken);
-            }
-            taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          }
-
-          // Follow the size of the DMX packets. A smaller size must be seen
-          // twice in a row because a glitch can also cut a packet short.
-          // Alternate start code packets are ignored: their size is unrelated
-          // to DMX data.
-          if (driver->dmx.data[0] == DMX_SC && packet_size > 0 &&
-              packet_size <= DMX_PACKET_SIZE_MAX) {
-            taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-            if (packet_size > driver->dmx.rx_size ||
-                packet_size == driver->dmx.last_rx_size) {
-              driver->dmx.rx_size = packet_size;
-            }
-            driver->dmx.last_rx_size = packet_size;
-            taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          }
+        if (progress == DMX_PROGRESS_IN_DATA) {
+          // The frame in progress ends here and is valid whatever its length
+          // (E1.11 allows 1 to 512 data slots). The break itself is pushed to
+          // the FIFO as a null slot. It may have been read in an earlier pass
+          // and does not belong to the frame. If bytes were discarded in this
+          // pass, the null slot is among them.
+          const int drop = discarded > 0 ? 0 : 1;
+          dmx_uart_rx_frame_end(driver, drop, DMX_OK, &task_awoken);
         }
 
-        // Reset the DMX buffer for the next packet
+        // Open a new frame unless a task is using the driver to send
         taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-        driver->dmx.status = DMX_STATUS_RECEIVING;
-        driver->dmx.progress = DMX_PROGRESS_IN_BREAK;
-        driver->dmx.head = 0;
+        if (!driver->dmx.send_pending &&
+            driver->dmx.status != DMX_STATUS_SENDING) {
+          driver->dmx.status = DMX_STATUS_RECEIVING;
+          driver->dmx.progress = DMX_PROGRESS_IN_BREAK;
+          driver->dmx.head = 0;
+        }
         taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
         continue;  // Nothing else to do on DMX break
-      } else if (driver->dmx.progress == DMX_PROGRESS_IN_BREAK ||
-                 driver->dmx.progress == DMX_PROGRESS_IN_MAB) {
-        taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-        // UART ISR cannot detect MAB so we go straight to DMX_PROGRESS_IN_DATA
-        driver->dmx.progress = DMX_PROGRESS_IN_DATA;
-        taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
       }
 
-      // Guard against notifying multiple times for the same packet
-      if (driver->dmx.progress != DMX_PROGRESS_IN_DATA) {
+      // Nothing to do unless a frame is being received
+      if (!frame_open || (progress != DMX_PROGRESS_IN_DATA && read_len == 0)) {
         continue;
       }
 
-      // Process the data depending on the type of packet that was received
-      dmx_err_t err;
-      int rdm_type;
-      bool packet_is_complete;
-      if (intr_flags & DMX_INTR_RX_ERR) {
-        rdm_type = RDM_TYPE_IS_NOT_RDM;
-        packet_is_complete = true;
-        err = intr_flags & DMX_INTR_RX_FIFO_OVERFLOW
-                  ? DMX_ERR_UART_OVERFLOW   // UART overflow
-                  : DMX_ERR_IMPROPER_SLOT;  // Missing stop bits
-      } else {
-        // Determine the type of the packet that was received
-        const uint8_t sc = driver->dmx.data[0];  // DMX start-code.
-        if (sc == RDM_SC) {
-          rdm_type = RDM_TYPE_IS_UNKNOWN;  // Determine actual type later
-        } else if (sc == RDM_PREAMBLE || sc == RDM_DELIMITER) {
-          rdm_type = RDM_TYPE_IS_DISCOVERY;
-        } else {
-          rdm_type = RDM_TYPE_IS_NOT_RDM;
-          taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-          // Get the best resolution on the controller EOP timestamp
-          driver->dmx.controller_eop_timestamp = now;
-          taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-        }
+      // A null slot without stop bits is the beginning of a break, not an error
+      const bool is_break = !(intr_flags & DMX_INTR_RX_FIFO_OVERFLOW) &&
+                            dmx_head > 0 && rx[dmx_head - 1] == 0;
 
-        // Set inter-slot timer for RDM response packets
-        if (driver->is_controller && rdm_type != RDM_TYPE_IS_NOT_RDM) {
-          dmx_timer_set_counter(dmx_num, 0);
-          dmx_timer_set_alarm(dmx_num, RDM_TIMING_RESPONDER_INTER_SLOT_MAX,
-                              false);
-        }
-
-        err = DMX_OK;
+      // A UART error closes the frame immediately with an error
+      if ((intr_flags & DMX_INTR_RX_ERR) && !is_break) {
+        const int err = intr_flags & DMX_INTR_RX_FIFO_OVERFLOW
+                            ? DMX_ERR_UART_OVERFLOW   // UART overflow
+                            : DMX_ERR_IMPROPER_SLOT;  // Missing stop bits
+        dmx_uart_rx_frame_end(driver, 0, err, &task_awoken);
+        continue;
       }
-      while (err == DMX_OK) {
+
+      if (read_len == 0) {
+        continue;  // No new slot for the frame in progress
+      }
+
+      // Determine the type of the packet that was received
+      int rdm_type;
+      const uint8_t sc = rx[0];  // DMX start-code.
+      if (sc == RDM_SC) {
+        rdm_type = RDM_TYPE_IS_UNKNOWN;  // Determine actual type later
+      } else if (sc == RDM_PREAMBLE || sc == RDM_DELIMITER) {
+        rdm_type = RDM_TYPE_IS_DISCOVERY;
+      } else {
+        rdm_type = RDM_TYPE_IS_NOT_RDM;
+        taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+        // Get the best resolution on the controller EOP timestamp
+        driver->dmx.controller_eop_timestamp = now;
+        taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
+      }
+
+      // Set inter-slot timer for RDM response packets
+      if (driver->is_controller && rdm_type != RDM_TYPE_IS_NOT_RDM) {
+        dmx_timer_set_counter(dmx_num, 0);
+        dmx_timer_set_alarm(dmx_num, RDM_TIMING_RESPONDER_INTER_SLOT_MAX,
+                            false);
+      }
+
+      bool packet_is_complete = false;
+      while (true) {
         if (rdm_type == RDM_TYPE_IS_DISCOVERY) {
           // Parse an RDM discovery response packet
           if (dmx_head < 17) {
@@ -177,7 +227,7 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
           // Get the delimiter index
           int delimiter_idx = 0;
           for (; delimiter_idx <= 7; ++delimiter_idx) {
-            const uint8_t slot_value = driver->dmx.data[delimiter_idx];
+            const uint8_t slot_value = rx[delimiter_idx];
             if (slot_value != RDM_PREAMBLE) {
               if (slot_value != RDM_DELIMITER) {
                 delimiter_idx = 9;  // Force invalid packet type
@@ -194,7 +244,7 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
           if (dmx_head < delimiter_idx + 17) {
             packet_is_complete = false;
             break;  // Haven't received full RDM_PID_DISC_UNIQUE_BRANCH response
-          } else if (!rdm_read_header(dmx_num, NULL)) {
+          } else if (!rdm_parse_header(rx, NULL)) {
             rdm_type = RDM_TYPE_IS_NOT_RDM;
             continue;  // Packet is malformed - treat it as DMX
           } else {
@@ -209,22 +259,21 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
           if (dmx_head < sizeof(rdm_header_t) + 2) {
             packet_is_complete = false;
             break;  // Haven't received full RDM header and checksum yet
-          } else if (driver->dmx.data[1] != RDM_SUB_SC ||
-                     !rdm_cc_is_valid(driver->dmx.data[20]) ||
-                     (msg_len = driver->dmx.data[2]) < sizeof(rdm_header_t)) {
+          } else if (rx[1] != RDM_SUB_SC || !rdm_cc_is_valid(rx[20]) ||
+                     (msg_len = rx[2]) < sizeof(rdm_header_t)) {
             rdm_type = RDM_TYPE_IS_NOT_RDM;
             continue;  // Packet is malformed - treat it as DMX
           } else if (dmx_head < msg_len + 2) {
             packet_is_complete = false;
             break;  // Haven't received full RDM packet and checksum yet
-          } else if (!rdm_read_header(dmx_num, NULL)) {
+          } else if (!rdm_parse_header(rx, NULL)) {
             rdm_type = RDM_TYPE_IS_NOT_RDM;
             continue;  // Packet is malformed - treat it as DMX
           } else {
             bool responder_sent_last;
-            const rdm_cc_t cc = driver->dmx.data[20];
-            const rdm_pid_t *pid = (rdm_pid_t *)&driver->dmx.data[21];
-            const rdm_uid_t *uid_ptr = (rdm_uid_t *)&driver->dmx.data[3];
+            const rdm_cc_t cc = rx[20];
+            const rdm_pid_t *pid = (rdm_pid_t *)&rx[21];
+            const rdm_uid_t *uid_ptr = (rdm_uid_t *)&rx[3];
             const rdm_uid_t dest_uid = {.man_id = bswap16(uid_ptr->man_id),
                                         .dev_id = bswap32(uid_ptr->dev_id)};
             if (!rdm_cc_is_request(cc)) {
@@ -254,32 +303,23 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
             break;
           }
         } else {
-          // Parse a standard DMX packet
+          // Standard DMX packet (null or alternate start code). Its length is
+          // not known in advance: the frame is closed by the next break or by
+          // line idle, or right now if the buffer is full or the task only
+          // asked for the first rx_size slots.
           // TODO: verify that a data collision hasn't happened
           taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
           driver->dmx.last_controller_pid = 0;
           driver->dmx.responder_sent_last = false;
-          packet_is_complete =
-              (dmx_head >= (driver->dmx.size > 0 ? driver->dmx.size
-                                                 : driver->dmx.rx_size));
+          packet_is_complete = (dmx_head >= driver->dmx.rx_size ||
+                                dmx_head >= DMX_PACKET_SIZE_MAX);
           taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
           break;
         }
       }
-      if (!packet_is_complete) {
-        continue;
+      if (packet_is_complete) {
+        dmx_uart_rx_frame_end(driver, 0, DMX_OK, &task_awoken);
       }
-      dmx_timer_stop(dmx_num);
-
-      // Set driver flags and notify task
-      taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-      driver->dmx.progress = DMX_PROGRESS_COMPLETE;
-      driver->dmx.status = DMX_STATUS_IDLE;  // Could still be receiving data
-      if (driver->task_waiting) {
-        xTaskNotifyFromISR(driver->task_waiting, err, eSetValueWithOverwrite,
-                           &task_awoken);
-      }
-      taskEXIT_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
     }
 
     // DMX Transmit #####################################################
@@ -309,7 +349,6 @@ static void DMX_ISR_ATTR dmx_uart_isr(void *arg) {
 
       // Update the DMX status and notify task
       taskENTER_CRITICAL_ISR(DMX_SPINLOCK(dmx_num));
-      driver->dmx.size = 0;  // The size sent says nothing about the next packet
       driver->dmx.progress = DMX_PROGRESS_COMPLETE;
       driver->dmx.status = DMX_STATUS_IDLE;
       if (driver->task_waiting) {

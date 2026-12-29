@@ -270,9 +270,10 @@ int dmx_write_slot(dmx_port_t dmx_num, size_t slot_num, uint8_t value);
  * blocking function. This function first blocks until the DMX driver is idle
  * and then it blocks using a timeout until a new packet is received. A packet
  * is considered complete when the number of slots received is equal to or
- * greater than the number of bytes specified by the size argument, or when a
- * complete RDM packet is received. This function will timeout early according
- * to RDM specification if an RDM packet is expected.
+ * greater than the number of bytes specified by the size argument, when the
+ * packet ends (next DMX break or idle line), or when a complete RDM packet is
+ * received. This function will timeout early according to RDM specification if
+ * an RDM packet is expected.
  *
  * @note This function uses FreeRTOS direct-to-task notifications to block and
  * unblock. Using task notifications on the same task that calls this function
