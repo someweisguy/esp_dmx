@@ -36,7 +36,7 @@ bool rdm_send_disc_mute(dmx_port_t dmx_num, const rdm_uid_t *dest_uid,
                                  .pid = RDM_PID_DISC_MUTE};
 
   const char *format = "wv";
-  return rdm_send_request(dmx_num, &request, format, &mute, sizeof(*mute), ack);
+  return rdm_send_request(dmx_num, &request, format, mute, sizeof(*mute), ack);
 }
 
 bool rdm_send_disc_un_mute(dmx_port_t dmx_num, const rdm_uid_t *dest_uid,
@@ -51,7 +51,7 @@ bool rdm_send_disc_un_mute(dmx_port_t dmx_num, const rdm_uid_t *dest_uid,
                                  .pid = RDM_PID_DISC_UN_MUTE};
 
   const char *format = "wv";
-  return rdm_send_request(dmx_num, &request, format, &mute, sizeof(*mute), ack);
+  return rdm_send_request(dmx_num, &request, format, mute, sizeof(*mute), ack);
 }
 
 int rdm_discover_with_callback(dmx_port_t dmx_num, rdm_disc_cb_t cb,

@@ -53,13 +53,12 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
 
   // Copy the old data in the DMX buffer to a temporary buffer
   uint8_t old_data[257];
-  const size_t packet_size = header.message_len + 2; 
-  dmx_read(dmx_num, old_data, packet_size);
+  dmx_read(dmx_num, old_data, sizeof(old_data));
 
   // Write and send the RDM request
   rdm_write(dmx_num, &header, request->format, request->pd);
   if (!dmx_send(dmx_num)) {
-    dmx_write(dmx_num, old_data, packet_size);  // Write old data back
+    dmx_write(dmx_num, old_data, sizeof(old_data));  // Write old data back
     xSemaphoreGiveRecursive(driver->mux);
     if (ack != NULL) {
       ack->err = DMX_OK;
@@ -77,7 +76,7 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
   if (rdm_uid_is_broadcast(request->dest_uid) &&
       request->pid != RDM_PID_DISC_UNIQUE_BRANCH) {
     dmx_wait_sent(dmx_num, dmx_ms_to_ticks(23));
-    dmx_write(dmx_num, old_data, packet_size);  // Write old data back
+    dmx_write(dmx_num, old_data, sizeof(old_data));  // Write old data back
     xSemaphoreGiveRecursive(driver->mux);
     if (ack != NULL) {
       ack->err = DMX_OK;
@@ -101,7 +100,7 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
 
   // Return early if no response was received
   if (packet.size == 0) {
-    dmx_write(dmx_num, old_data, packet_size);  // Write old data back
+    dmx_write(dmx_num, old_data, sizeof(old_data));  // Write old data back
     xSemaphoreGiveRecursive(driver->mux);
     if (ack != NULL) {
       ack->src_uid = (rdm_uid_t){0, 0};
@@ -115,7 +114,7 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
 
   // Return early if the response checksum was invalid
   if (!rdm_read_header(dmx_num, &header)) {
-    dmx_write(dmx_num, old_data, packet_size);  // Write old data back
+    dmx_write(dmx_num, old_data, sizeof(old_data));  // Write old data back
     xSemaphoreGiveRecursive(driver->mux);
     if (ack != NULL) {
       ack->src_uid = (rdm_uid_t){0, 0};
@@ -130,7 +129,7 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
   // Copy the parameter data into the output
   if (header.response_type == RDM_RESPONSE_TYPE_ACK &&
       header.pid != RDM_PID_DISC_UNIQUE_BRANCH) {
-    if (pd == NULL) {
+    if (pd != NULL) {
       rdm_read_pd(dmx_num, format, pd, size);
     }
   }
@@ -162,7 +161,7 @@ size_t rdm_send_request(dmx_port_t dmx_num, const rdm_request_t *request,
   }
 
   // Write the old data from before the request back into the DMX driver
-  dmx_write(dmx_num, old_data, packet_size);
+  dmx_write(dmx_num, old_data, sizeof(old_data));
 
   // Give the mutex back and return the PDL or true on success
   xSemaphoreGiveRecursive(driver->mux);
